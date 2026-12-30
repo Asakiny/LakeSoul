@@ -34,7 +34,10 @@ class Engine:
         self.db = db
 
     def load(self, table: str, source: str, keys: list[str]) -> None:
-        """Create ``table`` from the Parquet files under the ``source`` prefix."""
+        """Create ``table`` from the Parquet files under the ``source`` prefix.
+
+        Without ``keys`` the table is append-only: no merge path is involved.
+        """
         raise NotImplementedError
 
     def upsert(self, table: str, source: str, keys: list[str]) -> None:
@@ -42,6 +45,15 @@ class Engine:
 
     def query(self, sql: str) -> list[tuple[Any, ...]]:
         raise NotImplementedError
+
+    def use(self) -> None:
+        """Resolve unqualified table names against ``db``."""
+
+    def warm_up(self, source: str) -> None:
+        """Exclude start-up cost that a long-running service would not pay."""
+
+    def close(self) -> None:
+        """Release the engine; servers keep running."""
 
     def drop(self, table: str) -> None:
         raise NotImplementedError
@@ -65,7 +77,6 @@ class LakeSoul(Engine):
 
     def __init__(self, variant: str, buckets: int, db: str) -> None:
         super().__init__(variant, buckets, db)
-        import psycopg
         from lakesoul import LakeSoulCatalog
 
         self.format = "vortex-compact" if variant == "default" else variant
@@ -76,24 +87,34 @@ class LakeSoul(Engine):
             "fs.s3a.path.style.access": "true",
             "fs.s3a.endpoint.region": os.environ["AWS_REGION"],
         }
-        self.catalog = LakeSoulCatalog.from_env(object_store_options=self.options)
-        self.con = psycopg.connect(
+        # A PostgreSQL database of the endpoint is a LakeSoul namespace.
+        with self.connect("default") as admin:
+            known = admin.execute("SELECT datname FROM pg_database").fetchall()
+            if (db,) not in known:
+                admin.execute(f"CREATE DATABASE {db}")
+        self.catalog = LakeSoulCatalog.from_env(
+            namespace=db, object_store_options=self.options
+        )
+        self.con = self.connect(db)
+
+    @staticmethod
+    def connect(database: str):
+        import psycopg
+
+        return psycopg.connect(
             host="127.0.0.1",
             port=int(os.environ["LAKESOUL_PORT"]),
             user=os.environ["LAKESOUL_PG_USERNAME"],
             password="unused",
-            dbname="default",
+            dbname=database,
             autocommit=True,
         )
 
-    def _name(self, table: str) -> str:
-        return f"{self.db}_{table}"
-
     def relation(self, table: str) -> str:
-        return self._name(table)
+        return table
 
     def prefix(self, table: str) -> str:
-        return f"{BUCKET}/lakesoul/native/{self._name(table)}"
+        return f"{BUCKET}/lakesoul/native/{self.db}/{table}"
 
     def _reader(self, source: str):
         import pyarrow.dataset as ds
@@ -105,25 +126,29 @@ class LakeSoul(Engine):
     def load(self, table: str, source: str, keys: list[str], **create: Any) -> None:
         reader = self._reader(source)
         handle = self.catalog.create_table(
-            self._name(table),
+            table,
             path=f"s3://{self.prefix(table)}",
             schema=reader.schema,
             primary_keys=keys,
-            hash_bucket_num=self.buckets,
+            hash_bucket_num=self.buckets if keys else None,
             **create,
         )
         handle.write_arrow(reader, format=self.format, thread_num=CPUS)
 
     def upsert(self, table: str, source: str, keys: list[str]) -> None:
-        handle = self.catalog.table(self._name(table))
+        handle = self.catalog.table(table)
         handle.write_arrow(self._reader(source), format=self.format, thread_num=CPUS)
 
     def query(self, sql: str) -> list[tuple[Any, ...]]:
         return self.con.execute(sql).fetchall()
 
     def drop(self, table: str) -> None:
-        self.con.execute(f"DROP TABLE IF EXISTS {self._name(table)}")
+        self.con.execute(f"DROP TABLE IF EXISTS {table}")
         s3.delete(self.prefix(table))
+
+    def thread_client(self):
+        con = self.connect(self.db)
+        return lambda sql: con.execute(sql).fetchall()
 
     def storage(self, table: str) -> dict[str, int]:
         return s3.usage(self.prefix(table))
@@ -164,6 +189,9 @@ class DuckLake(Engine):
     def relation(self, table: str) -> str:
         return f"lake.{self.db}.{table}"
 
+    def use(self) -> None:
+        self.con.execute(f"USE lake.{self.db}")
+
     def load(self, table: str, source: str, keys: list[str]) -> None:
         self.con.execute(
             f"CREATE TABLE {self.relation(table)} AS "
@@ -184,6 +212,10 @@ class DuckLake(Engine):
     def drop(self, table: str) -> None:
         self.con.execute(f"DROP TABLE IF EXISTS {self.relation(table)}")
         s3.delete(f"{BUCKET}/ducklake/{self.db}/{table}")
+
+    def thread_client(self):
+        cur = self.con.cursor()
+        return lambda sql: cur.execute(sql).fetchall()
 
     def compact(self, table: str) -> None:
         self.con.execute(
@@ -241,13 +273,17 @@ class Doris(Engine):
         body = ", ".join(
             f"`{c}` {columns[c]}{' NOT NULL' if c in keys else ''}" for c in ordered
         )
-        mow = "false" if self.variant == "mor" else "true"
+        first = ordered[0]
+        model, props = f"DUPLICATE KEY({first})", {"replication_num": "1"}
+        if keys:
+            model = f"UNIQUE KEY({', '.join(keys)})"
+            mow = "false" if self.variant == "mor" else "true"
+            props["enable_unique_key_merge_on_write"] = mow
+        properties = ", ".join(f"'{k}' = '{v}'" for k, v in props.items())
         self._run(
-            f"CREATE TABLE {self.relation(table)} ({body}) "
-            f"UNIQUE KEY({', '.join(keys)}) "
-            f"DISTRIBUTED BY HASH({keys[0]}) BUCKETS {self.buckets} "
-            f"PROPERTIES ('replication_num' = '1', "
-            f"'enable_unique_key_merge_on_write' = '{mow}')"
+            f"CREATE TABLE {self.relation(table)} ({body}) {model} "
+            f"DISTRIBUTED BY HASH({first}) BUCKETS {self.buckets} "
+            f"PROPERTIES ({properties})"
         )
         self.upsert(table, source, keys)
 
@@ -261,6 +297,25 @@ class Doris(Engine):
 
     def query(self, sql: str) -> list[tuple[Any, ...]]:
         return self._run(sql)
+
+    def use(self) -> None:
+        self._run(f"USE {self.db}")
+
+    def thread_client(self):
+        import pymysql
+
+        con = pymysql.connect(host="127.0.0.1", port=9030, user="root", autocommit=True)
+        with con.cursor() as cur:
+            cur.execute(f"USE {self.db}")
+            for name in ("enable_sql_cache", "enable_query_cache"):
+                cur.execute(f"SET {name} = false")
+
+        def run(sql: str) -> list[tuple[Any, ...]]:
+            with con.cursor() as cur:
+                cur.execute(sql)
+                return list(cur.fetchall())
+
+        return run
 
     def drop(self, table: str) -> None:
         self._run(f"DROP TABLE IF EXISTS {self.relation(table)} FORCE")
@@ -298,4 +353,115 @@ class Doris(Engine):
         return {"files": files, "bytes": total}
 
 
-ENGINES: dict[str, type[Engine]] = {e.name: e for e in (LakeSoul, DuckLake, Doris)}
+class Lance(Engine):
+    """Lance dataset updated with merge_insert and queried by DuckDB."""
+
+    name = "lance"
+
+    def __init__(self, variant: str, buckets: int, db: str) -> None:
+        super().__init__(variant, buckets, db)
+        import duckdb
+
+        self.con = duckdb.connect(
+            config={"threads": CPUS, "memory_limit": f"{MEM_GB}GB"}
+        )
+        self.options = {
+            "aws_access_key_id": os.environ["AWS_ACCESS_KEY_ID"],
+            "aws_secret_access_key": os.environ["AWS_SECRET_ACCESS_KEY"],
+            "aws_endpoint": os.environ["AWS_ENDPOINT"],
+            "aws_region": os.environ["AWS_REGION"],
+            "allow_http": "true",
+            "aws_virtual_hosted_style_request": "false",
+        }
+        self.tables: list[str] = []
+
+    def uri(self, table: str) -> str:
+        return f"s3://{BUCKET}/lance/{self.db}/{table}.lance"
+
+    def dataset(self, table: str):
+        import lance
+
+        return lance.dataset(self.uri(table), storage_options=self.options)
+
+    def _reader(self, source: str):
+        import pyarrow.dataset as ds
+
+        path = source.removeprefix("s3://")
+        data = ds.dataset(path, filesystem=s3.filesystem(), format="parquet")
+        return data.scanner(batch_size=65536).to_reader()
+
+    def load(self, table: str, source: str, keys: list[str]) -> None:
+        import lance
+
+        data = lance.write_dataset(
+            self._reader(source), self.uri(table), storage_options=self.options
+        )
+        for key in keys:
+            # merge_insert joins on this index; without it every commit scans.
+            data.create_scalar_index(key, "BTREE")
+
+    def upsert(self, table: str, source: str, keys: list[str]) -> None:
+        data = self.dataset(table)
+        (
+            data.merge_insert(keys)
+            .when_matched_update_all()
+            .when_not_matched_insert_all()
+            .execute(self._reader(source))
+        )
+        self.dataset(table).optimize.optimize_indices()
+
+    def relation(self, table: str) -> str:
+        if table not in self.tables:
+            self.tables.append(table)
+        self.con.register(table, self.dataset(table))
+        return table
+
+    def query(self, sql: str) -> list[tuple[Any, ...]]:
+        return self.con.execute(sql).fetchall()
+
+    def drop(self, table: str) -> None:
+        s3.delete(f"{BUCKET}/lance/{self.db}/{table}.lance")
+
+    def thread_client(self):
+        import duckdb
+
+        con = duckdb.connect(config={"threads": 1})
+        registered: dict[str, int] = {}
+
+        def run(sql: str) -> list[tuple[Any, ...]]:
+            # Re-register when a commit moved the dataset to a new version.
+            for table in self.tables:
+                data = self.dataset(table)
+                if registered.get(table) != data.version:
+                    con.register(table, data)
+                    registered[table] = data.version
+            return con.execute(sql).fetchall()
+
+        return run
+
+    def compact(self, table: str) -> None:
+        self.dataset(table).optimize.compact_files()
+        self.dataset(table).optimize.optimize_indices()
+
+    def storage(self, table: str) -> dict[str, int]:
+        return s3.usage(f"{BUCKET}/lance/{self.db}/{table}.lance")
+
+
+ENGINES: dict[str, type[Engine]] = {
+    e.name: e for e in (LakeSoul, DuckLake, Doris, Lance)
+}
+
+SPARK_FORMATS = ("lakesoul", "paimon", "iceberg", "hudi", "delta")
+SYSTEMS = [f"{e}-native" for e in ENGINES] + [f"{f}-spark" for f in SPARK_FORMATS]
+
+
+def open_engine(system: str, variant: str, buckets: int, db: str) -> Engine:
+    """``<name>-native`` uses the engine itself, ``<format>-spark`` uses Spark."""
+    name, path = system.rsplit("-", 1)
+    if path == "spark":
+        from spark_formats import SparkEngine
+
+        return SparkEngine(name, variant, buckets, db)
+    if variant not in ENGINES[name].variants:
+        raise SystemExit(f"{name} variants: {', '.join(ENGINES[name].variants)}")
+    return ENGINES[name](variant, buckets, db)

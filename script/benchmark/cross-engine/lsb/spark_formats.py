@@ -17,6 +17,7 @@ from pyspark.sql import DataFrame, SparkSession
 
 import s3
 from common import BUCKET, CPUS, MEM_GB, ROOT
+from native import Engine
 
 JARS = ROOT / "jars"
 S3A_JARS = ["hadoop-aws.jar", "aws-sdk-v1.jar"]
@@ -143,13 +144,12 @@ class LakeSoul(Format):
         super().drop(table)
 
     def load(self, table: str, df: DataFrame, keys: list[str]) -> None:
-        (
-            df.write.format("lakesoul")
-            .option("hashPartitions", ",".join(keys))
-            .option("hashBucketNum", str(self.buckets))
-            .mode("overwrite")
-            .save(self.path(table))
-        )
+        writer = df.write.format("lakesoul").mode("overwrite")
+        if keys:
+            writer = writer.option("hashPartitions", ",".join(keys)).option(
+                "hashBucketNum", str(self.buckets)
+            )
+        writer.save(self.path(table))
 
     def upsert(self, table: str, df: DataFrame, keys: list[str]) -> None:
         self._table(table).upsert(df._jdf, "")
@@ -196,11 +196,13 @@ class Paimon(Format):
         self.spark.sql(f"DROP TABLE IF EXISTS paimon.{self.db}.{table}")
 
     def load(self, table: str, df: DataFrame, keys: list[str]) -> None:
-        props = {"primary-key": ",".join(keys), "bucket": str(self.buckets), **self.props}
+        props = dict(self.props)
+        if keys:
+            props |= {"primary-key": ",".join(keys), "bucket": str(self.buckets)}
         options = ", ".join(f"'{k}' = '{v}'" for k, v in props.items())
         self.spark.sql(
             f"CREATE TABLE paimon.{self.db}.{table} ({ddl_columns(df, keys)}) "
-            f"TBLPROPERTIES ({options})"
+            + (f"TBLPROPERTIES ({options})" if options else "")
         )
         self.upsert(table, df, keys)
 
@@ -347,7 +349,20 @@ class Hudi(Format):
         )
 
     def load(self, table: str, df: DataFrame, keys: list[str]) -> None:
-        self._write(table, df, keys, "bulk_insert", "overwrite")
+        if keys:
+            self._write(table, df, keys, "bulk_insert", "overwrite")
+            return
+        # A keyless Hudi table: copy-on-write base files, record keys generated.
+        (
+            df.write.format("hudi")
+            .option("hoodie.table.name", table)
+            .option("hoodie.datasource.write.table.type", "COPY_ON_WRITE")
+            .option("hoodie.datasource.write.partitionpath.field", "")
+            .option("hoodie.datasource.write.operation", "bulk_insert")
+            .option("hoodie.bulkinsert.shuffle.parallelism", str(CPUS * 2))
+            .mode("overwrite")
+            .save(self.path(table))
+        )
 
     def upsert(self, table: str, df: DataFrame, keys: list[str]) -> None:
         self._write(table, df, keys, "upsert", "append")
@@ -367,3 +382,47 @@ class Hudi(Format):
 FORMATS: dict[str, type[Format]] = {
     f.name: f for f in (LakeSoul, Paimon, Iceberg, Hudi, Delta)
 }
+
+
+class SparkEngine(Engine):
+    """Presents a table format as an engine whose SQL runs in Spark."""
+
+    def __init__(self, fmt: str, variant: str, buckets: int, db: str) -> None:
+        super().__init__(variant, buckets, db)
+        cls = FORMATS[fmt]
+        if variant not in cls.variants:
+            raise SystemExit(f"{fmt} variants: {', '.join(cls.variants)}")
+        self.spark = session(cls, f"lsbench-{fmt}")
+        self.format = cls(self.spark, variant, buckets, db)
+        self.format.setup()
+
+    def _read(self, source: str) -> DataFrame:
+        return self.spark.read.parquet(source.replace("s3://", "s3a://"))
+
+    def warm_up(self, source: str) -> None:
+        """Start the JVM read path, so the first load is not charged for it."""
+        self._read(source).limit(1000).collect()
+
+    def load(self, table: str, source: str, keys: list[str]) -> None:
+        self.format.load(table, self._read(source), keys)
+
+    def upsert(self, table: str, source: str, keys: list[str]) -> None:
+        self.format.upsert(table, self._read(source), keys)
+
+    def query(self, sql: str) -> list[tuple]:
+        return [tuple(row) for row in self.spark.sql(sql).collect()]
+
+    def drop(self, table: str) -> None:
+        self.format.drop(table)
+
+    def compact(self, table: str) -> None:
+        self.format.compact(table)
+
+    def relation(self, table: str) -> str:
+        return self.format.relation(table)
+
+    def storage(self, table: str) -> dict[str, int]:
+        return self.format.storage(table)
+
+    def close(self) -> None:
+        self.spark.stop()
