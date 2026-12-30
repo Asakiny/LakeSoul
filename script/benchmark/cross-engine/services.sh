@@ -79,7 +79,14 @@ start_doris() {
 stop_base() {
     "${TMUX[@]}" kill-session -t =lsb-rustfs 2>/dev/null || true
 }
-stop_lakesoul() { "${TMUX[@]}" kill-session -t =lsb-lakesoul 2>/dev/null || true; }
+stop_lakesoul() {
+    # pg_endpoint daemonizes (setsid), so killing the tmux session leaves it
+    # listening on $LAKESOUL_PORT. Stop the leftover process as well.
+    "${TMUX[@]}" kill-session -t =lsb-lakesoul 2>/dev/null || true
+    pkill -f "lakesoul pg_endpoint" 2>/dev/null || true
+    # Bracket the pattern so this waiter does not match its own command line.
+    wait_for lakesoul-stopped 30 bash -c "! pgrep -f '[l]akesoul pg_endpoint' >/dev/null"
+}
 stop_doris() {
     "$LSB_ROOT/doris/be/bin/stop_be.sh" 2>/dev/null || true
     "$LSB_ROOT/doris/fe/bin/stop_fe.sh" 2>/dev/null || true
