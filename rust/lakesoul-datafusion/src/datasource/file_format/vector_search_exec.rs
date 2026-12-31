@@ -340,6 +340,22 @@ pub(crate) fn invalidate_snapshot_prefix(prefix: &str) {
     });
 }
 
+/// Drop cached snapshots whose read lease is no longer valid.
+///
+/// A lost lease cannot be reused: the next search must pin a complete fresh
+/// snapshot instead of handing a dead guard to the native reader.
+fn invalidate_invalid_snapshots() {
+    let mut cache = SNAPSHOT_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.retain(|entry| {
+        entry
+            .verified_read_guard
+            .as_ref()
+            .is_none_or(|guard| guard.ensure_valid().is_ok())
+    });
+}
+
 fn snapshot_cache_put(entry: Arc<CachedSnapshot>) {
     // Lazy shard handles are tiny and also live in the process-wide lazy-shard
     // cache; an eager fallback shard owns the whole decoded index, so the
@@ -642,6 +658,24 @@ fn index_pin_conflict(error: &DataFusionError) -> bool {
     matches!(error, DataFusionError::External(error)
         if matches!(error.downcast_ref::<lakesoul_metadata::LakeSoulMetaDataError>(),
             Some(lakesoul_metadata::LakeSoulMetaDataError::CommitConflict(_))))
+}
+
+/// True when a vector search lost its snapshot read lease.
+///
+/// Renewal failures surface as `CommitConflict` (`lost pins` / `renewal
+/// failed`). The cancellation path reports `vector index read lease was lost`.
+/// Both require retrying the complete snapshot; substituting a subset of
+/// newer views is not allowed.
+fn vector_read_lease_conflict(error: &DataFusionError) -> bool {
+    if index_pin_conflict(error) {
+        return true;
+    }
+    let text = error.to_string();
+    text.contains("vector index read lease was lost")
+        || text.contains("index read lease renewal failed")
+        || text.contains("lost pins:")
+        || text.contains("index read lease expired")
+        || text.contains("index read lease was released")
 }
 
 async fn fresh_vector_views(
@@ -2310,8 +2344,9 @@ impl LakeSoulVectorSearchExec {
             )
             .await
         {
-            Err(error) if index_pin_conflict(&error) => {
+            Err(error) if vector_read_lease_conflict(&error) => {
                 self.record_diagnostic(VectorDiagnostic::PinConflict);
+                invalidate_invalid_snapshots();
                 // Retry the complete set and every source/coverage proof; do
                 // not substitute newer views into an already validated subset.
                 match self
@@ -2327,7 +2362,7 @@ impl LakeSoulVectorSearchExec {
                     )
                     .await
                 {
-                    Err(error) if index_pin_conflict(&error) => {
+                    Err(error) if vector_read_lease_conflict(&error) => {
                         self.record_diagnostic(VectorDiagnostic::PinConflict);
                         self.record_diagnostic(VectorDiagnostic::PinUnusable);
                         Ok(None)
@@ -3979,68 +4014,8 @@ impl LakeSoulVectorSearchExec {
         }
         Ok(filters)
     }
-}
 
-impl ExecutionPlanProperties for LakeSoulVectorSearchExec {
-    fn output_partitioning(&self) -> &Partitioning {
-        &Partitioning::UnknownPartitioning(1)
-    }
-
-    fn output_ordering(&self) -> Option<&LexOrdering> {
-        None
-    }
-
-    fn boundedness(&self) -> Boundedness {
-        Boundedness::Bounded
-    }
-
-    fn pipeline_behavior(&self) -> EmissionType {
-        EmissionType::Incremental
-    }
-
-    fn equivalence_properties(&self) -> &EquivalenceProperties {
-        self.properties.equivalence_properties()
-    }
-}
-
-impl ExecutionPlan for LakeSoulVectorSearchExec {
-    fn name(&self) -> &str {
-        "LakeSoulVectorSearchExec"
-    }
-
-    fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.schema)
-    }
-
-    fn properties(&self) -> &Arc<PlanProperties> {
-        &self.properties
-    }
-
-    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        vec![]
-    }
-
-    fn apply_expressions(
-        &self,
-        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DFResult<TreeNodeRecursion>,
-    ) -> DFResult<TreeNodeRecursion> {
-        Ok(TreeNodeRecursion::Continue)
-    }
-
-    fn with_new_children(
-        self: Arc<Self>,
-        children: Vec<Arc<dyn ExecutionPlan>>,
-    ) -> DFResult<Arc<dyn ExecutionPlan>> {
-        if children.is_empty() {
-            Ok(self)
-        } else {
-            Err(DataFusionError::Internal(
-                "LakeSoulVectorSearchExec has no children".to_string(),
-            ))
-        }
-    }
-
-    fn execute(
+    fn execute_once(
         &self,
         partition: usize,
         context: Arc<TaskContext>,
@@ -4367,6 +4342,87 @@ impl ExecutionPlan for LakeSoulVectorSearchExec {
             span,
             "vector_search",
         ))
+    }
+}
+
+impl ExecutionPlanProperties for LakeSoulVectorSearchExec {
+    fn output_partitioning(&self) -> &Partitioning {
+        &Partitioning::UnknownPartitioning(1)
+    }
+
+    fn output_ordering(&self) -> Option<&LexOrdering> {
+        None
+    }
+
+    fn boundedness(&self) -> Boundedness {
+        Boundedness::Bounded
+    }
+
+    fn pipeline_behavior(&self) -> EmissionType {
+        EmissionType::Incremental
+    }
+
+    fn equivalence_properties(&self) -> &EquivalenceProperties {
+        self.properties.equivalence_properties()
+    }
+}
+
+impl ExecutionPlan for LakeSoulVectorSearchExec {
+    fn name(&self) -> &str {
+        "LakeSoulVectorSearchExec"
+    }
+
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DFResult<TreeNodeRecursion>,
+    ) -> DFResult<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        if children.is_empty() {
+            Ok(self)
+        } else {
+            Err(DataFusionError::Internal(
+                "LakeSoulVectorSearchExec has no children".to_string(),
+            ))
+        }
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> DFResult<SendableRecordBatchStream> {
+        match self.execute_once(partition, Arc::clone(&context)) {
+            Err(error) if vector_read_lease_conflict(&error) => {
+                // The cached snapshot lease died during this search. Drop that
+                // view and rerun the query against a complete fresh snapshot
+                // instead of returning the conflict to the SQL client.
+                invalidate_invalid_snapshots();
+                tracing::warn!(
+                    %error,
+                    "vector index read lease was lost; retrying the complete snapshot"
+                );
+                self.execute_once(partition, context)
+            }
+            other => other,
+        }
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -5036,6 +5092,22 @@ mod reader_reuse_tests {
     use datafusion::prelude::{SessionContext, col, lit};
     use object_store::{ObjectStore, ObjectStoreExt, memory::InMemory};
     use parquet::arrow::ArrowWriter;
+
+    #[test]
+    fn vector_read_lease_conflict_covers_renewal_and_cancel_paths() {
+        assert!(vector_read_lease_conflict(&DataFusionError::Execution(
+            "vector index read lease was lost".into()
+        )));
+        assert!(vector_read_lease_conflict(&DataFusionError::External(
+            Box::new(lakesoul_metadata::LakeSoulMetaDataError::CommitConflict(
+                "index read lease renewal failed: lost pins: expected 1, renewed 0"
+                    .into()
+            ))
+        )));
+        assert!(!vector_read_lease_conflict(&DataFusionError::Execution(
+            "vector_search_timeout: vector search exceeded 1 ms".into()
+        )));
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cancelled_vector_sibling_tasks_are_drained() {

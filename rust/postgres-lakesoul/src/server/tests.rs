@@ -4287,6 +4287,25 @@ fn incompatible_file_types_map_to_datatype_mismatch() {
     ));
 }
 
+#[test]
+fn vector_read_lease_conflicts_are_retryable() {
+    assert!(crate::pg_error::vector_read_lease_conflict_message(
+        "Execution error: vector index read lease was lost"
+    ));
+    assert!(crate::pg_error::vector_read_lease_conflict_message(
+        "Metadata commit conflict: index read lease renewal failed: lost pins: expected 1, renewed 0"
+    ));
+    assert!(!crate::pg_error::vector_read_lease_conflict_message(
+        "division by zero"
+    ));
+    assert!(super::statement_retries_read_lease(
+        "SELECT id FROM vec_sift ORDER BY vec <-> '[1]' LIMIT 10"
+    ));
+    assert!(!super::statement_retries_read_lease(
+        "INSERT INTO t VALUES (1)"
+    ));
+}
+
 /// A name the SQL planner could not resolve is PostgreSQL's `42703` or
 /// `42702`, however DataFusion wrapped it; the same schema error raised by an
 /// analyzer or optimizer rule is a broken plan and keeps the generic mapping.

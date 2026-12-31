@@ -45,6 +45,19 @@ pub(crate) fn metadata_retry_sqlstate(code: &SqlState) -> bool {
         || *code == SqlState::T_R_DEADLOCK_DETECTED
 }
 
+/// Read-lease conflicts must retry the complete snapshot, not a subset of views.
+pub(crate) fn vector_read_lease_conflict_message(message: &str) -> bool {
+    message.contains("vector index read lease was lost")
+        || message.contains("index read lease renewal failed")
+        || message.contains("lost pins:")
+        || message.contains("index read lease expired")
+        || message.contains("index read lease was released")
+}
+
+pub(crate) fn pgwire_vector_read_lease_conflict(error: &PgWireError) -> bool {
+    vector_read_lease_conflict_message(&error.to_string())
+}
+
 /// The metadata PostgreSQL errors that statement and commit paths pass through.
 pub(crate) fn metadata_sqlstate(error: &tokio_postgres::Error) -> Option<&SqlState> {
     error.code().filter(|code| {
