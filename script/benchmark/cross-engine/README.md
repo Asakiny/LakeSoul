@@ -41,4 +41,5 @@ cd script/benchmark/cross-engine
 - LakeSoul 4.1 默认文件格式是 `vortex-compact`；`--variant parquet` 用于和以 Parquet 为主的格式对齐。LakeSoul 原生路径没有用户触发的合并，合并由 Spark 路径覆盖。
 - 已知问题：LakeSoul Spark 读取路径在下推 `LIKE '%…'` 过滤条件时失败（`parse binary string failed`），B 组 q02、q09、q16、q20 因此失败。这是被测系统的结果，照实记录。
 - 已知问题：Doris 4.2 不支持 `AS 别名 (列名, …)` 这种派生表列名写法，B 组 q13 因此失败。同样照实记录。
+- 临时措施：LakeSoul 4.1.0 在向量检索中丢失索引读租约时，基准脚本对同一条查询重试一次。这不是引擎修复。引擎侧的重试在另一个拉取请求里，当前正式测试用的仍是未修补的 4.1.0。
 - 已知问题：LakeSoul 的 SQL 向量检索带高选择性过滤时不会补足被过滤掉的候选行。小规模试跑中 `label < 1`（约 1% 的行）的查询大多返回不足 10 行，recall 停在 0.64 左右，调高 `nprobe` 和 `exact_overfetch` 都没有改变。报告用 `short` 记录返回不足 k 行的查询数。

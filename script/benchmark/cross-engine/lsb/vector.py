@@ -39,6 +39,20 @@ def literal(vector: np.ndarray) -> str:
     return "[" + ",".join(f"{x:.7g}" for x in vector) + "]"
 
 
+def _lease_conflict(error: BaseException) -> bool:
+    text = str(error)
+    return any(
+        marker in text
+        for marker in (
+            "vector index read lease was lost",
+            "index read lease renewal failed",
+            "lost pins:",
+            "index read lease expired",
+            "index read lease was released",
+        )
+    )
+
+
 class Searcher:
     """One engine. ``connect`` returns a client usable from one thread."""
 
@@ -131,7 +145,14 @@ class LakeSoul(Searcher):
     def search(self, client: Any, query: np.ndarray, limit: int | None) -> list[int]:
         where = "" if limit is None else f"WHERE label < {limit} "
         sql = f"SELECT id FROM {self.table} {where}ORDER BY vec <-> '{literal(query)}' LIMIT {K}"
-        return [r[0] for r in client.execute(sql).fetchall()]
+        try:
+            return [r[0] for r in client.execute(sql).fetchall()]
+        except Exception as error:
+            # Temporary harness workaround for LakeSoul 4.1.0: a lost index
+            # read lease aborts the statement. One retry rebuilds the snapshot.
+            if not _lease_conflict(error):
+                raise
+            return [r[0] for r in client.execute(sql).fetchall()]
 
     def storage(self) -> dict[str, int]:
         return self.engine.storage(self.table)
