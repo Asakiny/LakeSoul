@@ -66,7 +66,9 @@ use crate::cancel::{
 };
 use crate::limits::{ConnectionPermit, ServerLimits, StatementOutcome};
 use crate::parameter_status::{ReportedParameters, report_changes};
-use crate::pg_error::{classify_error, metadata_sqlstate, sqlstate_error};
+use crate::pg_error::{
+    classify_error, metadata_sqlstate, pgwire_vector_read_lease_conflict, sqlstate_error,
+};
 use crate::read_only::{rejected_startup_isolation, statement_hooks_with};
 use crate::session::{PgSession, PgSessionFactory, SessionIdentity, SessionSettings};
 use crate::session_settings::{
@@ -267,6 +269,16 @@ where
         ))));
     }
     Ok(())
+}
+
+fn statement_retries_read_lease(statement: &str) -> bool {
+    let trimmed = statement.trim_start();
+    let head = trimmed
+        .split(|ch: char| ch.is_whitespace() || ch == '(')
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    matches!(head.as_str(), "SELECT" | "WITH" | "TABLE" | "VALUES")
 }
 
 /// Maps typed execution failures before falling back to legacy catalog errors.
@@ -615,7 +627,7 @@ impl LakeSoulQueryRouter {
                     sql = %statement,
                     "executing SQL (simple query)"
                 );
-                let planned = run_under_limit(&execution, async {
+                let mut planned = run_under_limit(&execution, async {
                     let qualified = crate::search_path::qualify_for_context(
                         &state.session.context,
                         &statement,
@@ -629,6 +641,34 @@ impl LakeSoulQueryRouter {
                     .await
                 })
                 .await;
+                if planned
+                    .as_ref()
+                    .err()
+                    .is_some_and(pgwire_vector_read_lease_conflict)
+                    && statement_retries_read_lease(&statement)
+                {
+                    // CommitConflict on a read lease must rebuild the complete
+                    // snapshot. Returning 40001/XX000 to the client leaves a
+                    // retryable search failed even though a fresh pin succeeds.
+                    warn!(
+                        sql = %statement,
+                        "vector index read lease conflict; retrying the complete snapshot"
+                    );
+                    planned = run_under_limit(&execution, async {
+                        let qualified = crate::search_path::qualify_for_context(
+                            &state.session.context,
+                            &statement,
+                        )?;
+                        let sql = qualified.as_deref().unwrap_or(&statement);
+                        <DfSessionService as SimpleQueryHandler>::do_query(
+                            state.service.as_ref(),
+                            client,
+                            sql,
+                        )
+                        .await
+                    })
+                    .await;
+                }
                 let responses = match planned {
                     Ok(responses) => responses,
                     Err(error) => {
